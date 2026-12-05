@@ -1,0 +1,66 @@
+name: SCA - Dependency-Check # Nombre que aparecerá en la pestaña Actions.
+on: # Define qué eventos activan el workflow.
+  push: # Ejecuta el análisis al enviar cambios a una rama.
+    branches: [main] # Limita el evento push a la rama main.
+  pull_request: # Ejecuta el análisis al abrir o actualizar un pull request.
+    branches: [main] # Limita el evento a pull requests cuyo destino es main.
+  workflow_dispatch: # Habilita la ejecución manual desde Actions.
+permissions: # Define los permisos del token que usa el workflow.
+  contents: read # Permite leer el código del repositorio.
+  security-events: write # Permite publicar el reporte SARIF en Code scanning.
+jobs: # Define los trabajos que GitHub ejecutará.
+  dependency-check: # Analiza las dependencias y publica los reportes.
+    name: Analizar dependencias # Nombre del trabajo en Actions.
+    runs-on: ubuntu-latest # Ejecuta el trabajo en un runner Linux de GitHub.
+    steps: # Define el orden de las acciones del trabajo.
+      - uses: actions/checkout@v7 # Descarga el código en el runner.
+        with: # Configura cómo se descarga el repositorio.
+          persist-credentials: false # Evita guardar el token en la configuración local de Git.
+      - uses: actions/setup-java@v6 # Prepara el JDK para ejecutar Maven.
+        with: # Configura la distribución y la versión del JDK.
+          distribution: temurin # Usa Eclipse Temurin.
+          java-version: '17' # Selecciona Java 17, como pide el laboratorio.
+      - name: Calcular semana de la caché # Genera una clave nueva por semana para guardar una base actualizada.
+        id: cache-week # Permite referenciar el resultado en el siguiente paso.
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT" # Escribe el año y la semana ISO en UTC.
+      - uses: actions/cache@v5 # Recupera y guarda la base local de Dependency-Check.
+        with: # Indica qué carpeta se guarda y cómo se busca.
+          path: ${{ runner.temp }}/dependency-check-data # Coincide con el directorio de datos del plugin.
+          key: ${{ runner.os }}-odc-13.0.0-${{ steps.cache-week.outputs.week }} # Separa la caché por sistema, versión y semana.
+          restore-keys: ${{ runner.os }}-odc-13.0.0- # Reutiliza una base anterior si aún no existe la caché de esta semana.
+      - name: Ejecutar OWASP Dependency-Check # Genera los reportes HTML, XML y SARIF en target.
+        env: # Expone el secreto únicamente al paso que ejecuta el análisis.
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }} # Proporciona la clave desde los secretos de GitHub Actions.
+        run: mvn -B org.owasp:dependency-check-maven:13.0.0:check -Dformat=HTML,XML,SARIF "-DdataDirectory=$RUNNER_TEMP/dependency-check-data" -DnvdApiKeyEnvironmentVariable=NVD_API_KEY -DossIndexAnalyzerEnabled=false # Ejecuta el plugin con la caché y la configuración local de la Parte B.
+      - name: Publicar SARIF en Code scanning # Envía los hallazgos a la pestaña de seguridad del repositorio.
+        if: ${{ always() && hashFiles('target/dependency-check-report.sarif') != '' }} # Publica si el archivo existe, incluso si Maven falló después de generarlo.
+        uses: github/codeql-action/upload-sarif@v4 # Carga el SARIF generado por Dependency-Check.
+        with: # Selecciona el archivo y la categoría de los resultados.
+          sarif_file: target/dependency-check-report.sarif # Usa el SARIF escrito por Maven.
+          category: dependency-check # Identifica este análisis dentro de Code scanning.
+      - name: Guardar reportes HTML y XML # Deja los reportes disponibles en Artifacts.
+        if: ${{ always() && hashFiles('target/dependency-check-report.html', 'target/dependency-check-report.xml') != '' }} # Conserva cualquier reporte que se haya generado.
+        uses: actions/upload-artifact@v7 # Publica un artefacto descargable de esta ejecución.
+        with: # Configura el nombre y el contenido del artefacto.
+          name: dependency-check-reports # Nombre mostrado en la sección Artifacts.
+          path: "target/dependency-check-report.html\ntarget/dependency-check-report.xml" # Enumera en dos líneas los archivos del artefacto.
+  sbom: # Genera el SBOM CycloneDX del punto extra.
+    name: Generar SBOM CycloneDX # Nombre del segundo trabajo en Actions.
+    runs-on: ubuntu-latest # Usa otro runner Linux de GitHub.
+    permissions: # Ajusta el token a lo que usa este trabajo.
+      contents: read # Permite descargar el código para resolver sus dependencias.
+    steps: # Define cómo se genera y guarda el inventario.
+      - uses: actions/checkout@v7 # Descarga el código que contiene el pom.xml.
+        with: # Configura cómo se descarga el repositorio.
+          persist-credentials: false # Evita guardar el token en la configuración local de Git.
+      - uses: actions/setup-java@v6 # Prepara el JDK para CycloneDX.
+        with: # Configura la distribución y la versión de Java.
+          distribution: temurin # Usa Eclipse Temurin.
+          java-version: '17' # Usa la misma versión de Java que el análisis.
+      - name: Generar inventario de dependencias # Crea el mismo SBOM de la Parte C.
+        run: mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputFormat=json # Escribe el inventario en target/bom.json.
+      - uses: actions/upload-artifact@v7 # Publica el archivo para descargarlo en Actions.
+        with: # Indica qué archivo se guarda y con qué nombre.
+          name: cyclonedx-sbom # Nombre del artefacto descargable.
+          path: target/bom.json # Archivo generado por el plugin CycloneDX.
+          if-no-files-found: error # Marca el trabajo como fallido si el SBOM no existe.
