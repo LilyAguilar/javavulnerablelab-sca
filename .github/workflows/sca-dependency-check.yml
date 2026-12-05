@@ -28,18 +28,28 @@ jobs: # Define los trabajos que GitHub ejecutará.
           path: ${{ runner.temp }}/dependency-check-data # Coincide con el directorio de datos del plugin.
           key: ${{ runner.os }}-odc-13.0.0-${{ steps.cache-week.outputs.week }} # Separa la caché por sistema, versión y semana.
           restore-keys: ${{ runner.os }}-odc-13.0.0- # Reutiliza una base anterior si aún no existe la caché de esta semana.
-      - name: Ejecutar OWASP Dependency-Check # Genera los reportes HTML, XML y SARIF en target.
+      - name: Ejecutar OWASP Dependency-Check # Genera todos los formatos del plugin, incluidos HTML, XML y SARIF.
         env: # Expone el secreto únicamente al paso que ejecuta el análisis.
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }} # Proporciona la clave desde los secretos de GitHub Actions.
-        run: mvn -B org.owasp:dependency-check-maven:13.0.0:check -Dformat=HTML,XML,SARIF "-DdataDirectory=$RUNNER_TEMP/dependency-check-data" -DnvdApiKeyEnvironmentVariable=NVD_API_KEY -DossIndexAnalyzerEnabled=false # Ejecuta el plugin con la caché y la configuración local de la Parte B.
+        run: mvn -B org.owasp:dependency-check-maven:13.0.0:check -Dformat=ALL "-DdataDirectory=$RUNNER_TEMP/dependency-check-data" -DnvdApiKeyEnvironmentVariable=NVD_API_KEY -DossIndexAnalyzerEnabled=false # Ejecuta el plugin con la caché y la configuración local de la Parte B.
+      - name: Comprobar qué reportes se generaron # Verifica los archivos antes de publicarlos.
+        id: reports # Permite usar los resultados en los pasos de publicación.
+        if: ${{ !cancelled() }} # Comprueba los archivos aunque Maven haya fallado.
+        shell: pwsh # Usa PowerShell para comprobar rutas locales con Test-Path.
+        run: | # Escribe la disponibilidad de los reportes como salidas del paso.
+          $sarif = Test-Path -LiteralPath 'target/dependency-check-report.sarif' -PathType Leaf # Comprueba el archivo para Code scanning.
+          $html = Test-Path -LiteralPath 'target/dependency-check-report.html' -PathType Leaf # Comprueba el reporte HTML.
+          $xml = Test-Path -LiteralPath 'target/dependency-check-report.xml' -PathType Leaf # Comprueba el reporte XML.
+          "sarif=$($sarif.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT # Habilita la publicación si existe el SARIF.
+          "artifacts=$(($html -or $xml).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT # Habilita la descarga si existe al menos un reporte.
       - name: Publicar SARIF en Code scanning # Envía los hallazgos a la pestaña de seguridad del repositorio.
-        if: ${{ always() && hashFiles('target/dependency-check-report.sarif') != '' }} # Publica si el archivo existe, incluso si Maven falló después de generarlo.
+        if: ${{ !cancelled() && steps.reports.outputs.sarif == 'true' }} # Publica si se generó el SARIF.
         uses: github/codeql-action/upload-sarif@v4 # Carga el SARIF generado por Dependency-Check.
         with: # Selecciona el archivo y la categoría de los resultados.
           sarif_file: target/dependency-check-report.sarif # Usa el SARIF escrito por Maven.
           category: dependency-check # Identifica este análisis dentro de Code scanning.
       - name: Guardar reportes HTML y XML # Deja los reportes disponibles en Artifacts.
-        if: ${{ always() && hashFiles('target/dependency-check-report.html', 'target/dependency-check-report.xml') != '' }} # Conserva cualquier reporte que se haya generado.
+        if: ${{ !cancelled() && steps.reports.outputs.artifacts == 'true' }} # Conserva cualquier reporte que se haya generado.
         uses: actions/upload-artifact@v7 # Publica un artefacto descargable de esta ejecución.
         with: # Configura el nombre y el contenido del artefacto.
           name: dependency-check-reports # Nombre mostrado en la sección Artifacts.
